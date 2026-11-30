@@ -1,6 +1,5 @@
 import pydicom
 import os
-import random
 
 def get_series_instance_uid(directorio):
     """

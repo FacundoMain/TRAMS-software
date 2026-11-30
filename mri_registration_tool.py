@@ -1,12 +1,9 @@
 __author__ = 'Alejo Chacon and Facundo Main'
 
-import itk
 import SimpleITK as sitk
 import time
 from load_registration import load_registration_dicom
 from RegisterImages.WithDicomReg import registerDicom
-import tkinter as tk
-from tkinter import filedialog
 from back_to_slices import convert_3d_image_to_slices
 from ROI_selection import select_roi_mask
 
@@ -20,31 +17,6 @@ RINTERNALROI = 4
 FINAL_TRANSFORM = None
 RIGID_TRANSFORM = None
 DEFORMABLE_TRANSFORM = None
-
-
-def recast_itk(image):
-    # Convertir la imagen sitkImage a un array NumPy
-    np_array = sitk.GetArrayFromImage(image)
-
-    # Convertir el array NumPy a una imagen ITK
-    itk_image = itk.GetImageFromArray(np_array)
-
-    # Asegurarse de que sea de tipo itk.Image[itk.F, 3]
-    itk_image = itk.cast_image_filter(itk_image, ttype=(type(itk_image), itk.Image[itk.F, 3]))
-
-    return itk_image
-
-def recast_sitk(image):
-    # Convertir la imagen ITK a un array NumPy
-    np_array = itk.array_view_from_image(image)
-
-    # Convertir el array NumPy a una imagen SimpleITK
-    sitk_image = sitk.GetImageFromArray(np_array)   
-
-    # Asegurarse de que sea de tipo sitkFloat32
-    sitk_image = sitk.Cast(sitk_image, sitk.sitkFloat32)
-
-    return sitk_image
 
 
 def fast_registration(fixed_image, moving_image):

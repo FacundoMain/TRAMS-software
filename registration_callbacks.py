@@ -3,7 +3,6 @@ import matplotlib.pyplot as plt
 import SimpleITK as sitk
 
 from IPython.display import clear_output
-from scipy import linalg
 from registration_utilities import registration_errors
 
 

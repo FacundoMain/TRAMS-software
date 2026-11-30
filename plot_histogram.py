@@ -5,7 +5,6 @@ import SimpleITK as sitk
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.widgets import TextBox
-import matplotlib.colorbar as cbar
 
 class ImageHistogramNavigator:
     def __init__(self, image_list):

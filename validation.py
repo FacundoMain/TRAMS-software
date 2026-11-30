@@ -1,6 +1,5 @@
 __author__ = "Facundo Main"
 
-import itk
 import SimpleITK as sitk
 import numpy as np
 from mri_registration_tool import get_transform

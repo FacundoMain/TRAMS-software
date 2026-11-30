@@ -100,17 +100,17 @@ if indice_final is not None:
 else:
     print("No se seleccionó ningún corte.")
 
-print("Seleccione la carpeta en la que se encuentra el TRAMS")
-time.sleep(2)
-trams_path = filedialog.askdirectory(title=f"Seleccione la carpeta que contiene el TRAMS en RGB")
-trams_img, trams_metadata = get_dicom_rgb(trams_path)
-print(f"Se cargó la imagen TRAMS desde la carpeta: {trams_path}")
+#print("Seleccione la carpeta en la que se encuentra el TRAMS")
+#time.sleep(2)
+#trams_path = filedialog.askdirectory(title=f"Seleccione la carpeta que contiene el TRAMS en RGB")
+#trams_img, trams_metadata = get_dicom_rgb(trams_path)
+#print(f"Se cargó la imagen TRAMS desde la carpeta: {trams_path}")
 
-tram_arrslices = convert_3d_image_to_arrslices(trams_img)
-mostrar_comparacion (tram_arrslices[indice_final], capturas_mrs, indice_final)
+#tram_arrslices = convert_3d_image_to_arrslices(trams_img)
+#mostrar_comparacion (tram_arrslices[indice_final], capturas_mrs, indice_final)
 
-exit = True
-exit()
+exit = False
+#exit()
 
 while exit == False: 
 

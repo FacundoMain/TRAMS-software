@@ -3,7 +3,6 @@ __author__ = 'Alejo Chacon'
 import SimpleITK as sitk
 import numpy as np
 import matplotlib.pyplot as plt
-import matplotlib.cm as cm
 
 def apply_lut(image_list, exclude_percent, lut):
     """
