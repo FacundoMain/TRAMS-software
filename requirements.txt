@@ -1,9 +1,8 @@
-pydicom==2.4.4
-IPython==8.21.0
-numpy==1.26.4
-matplotlib==3.9.0
-scipy==1.13.1
+
 SimpleITK==2.3.1
-DicomRTTool
-itk
-RegisteringImages
+numpy==2.5.4
+matplotlib==3.9.0
+opencv-python==5.0.0.93
+pydicom==2.4.4
+
+Python versión 3.12.10
