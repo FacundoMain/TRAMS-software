@@ -29,8 +29,69 @@ from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+# --------------------------------------------------------------------------
+# Ventana de carga: se muestra ANTES de importar las bibliotecas pesadas
+# (numpy, SimpleITK, matplotlib), que son las que hacen tardar el inicio.
+# --------------------------------------------------------------------------
+_ROOT = None          # raíz de Tk oculta (la ventana de carga cuelga de ella)
+_SPLASH = None
+_SPLASH_LABEL = None
+
+
+def _splash_show(msg):
+    global _ROOT, _SPLASH, _SPLASH_LABEL
+    _ROOT = tk.Tk()
+    _ROOT.withdraw()
+    _SPLASH = tk.Toplevel(_ROOT)
+    _SPLASH.overrideredirect(True)
+    _SPLASH.configure(bg="#4f8cff")
+    box = tk.Frame(_SPLASH, bg="#1b1e25", padx=48, pady=28)
+    box.pack(padx=2, pady=2)
+    tk.Label(box, text="NERV", bg="#1b1e25", fg="#e6e8ec", font=("Segoe UI", 28, "bold")).pack()
+    tk.Label(box, text="Neuroimaging Evaluator for Response Verification", bg="#1b1e25",
+             fg="#8b919c", font=("Segoe UI", 9)).pack(pady=(0, 16))
+    _SPLASH_LABEL = tk.Label(box, text=msg, bg="#1b1e25", fg="#e6e8ec", font=("Segoe UI", 11))
+    _SPLASH_LABEL.pack()
+    tk.Label(box, text="Esto puede tardar unos segundos…", bg="#1b1e25", fg="#8b919c",
+             font=("Segoe UI", 9)).pack(pady=(6, 0))
+    _SPLASH.update_idletasks()
+    w, h = _SPLASH.winfo_reqwidth(), _SPLASH.winfo_reqheight()
+    x = (_SPLASH.winfo_screenwidth() - w) // 2
+    y = (_SPLASH.winfo_screenheight() - h) // 2
+    _SPLASH.geometry(f"+{x}+{y}")
+    _SPLASH.update()
+
+
+def _splash_msg(msg):
+    """Cambia el texto de la ventana de carga (si está abierta)."""
+    if _SPLASH_LABEL is not None:
+        try:
+            _SPLASH_LABEL.config(text=msg)
+            _SPLASH.update()
+        except tk.TclError:
+            pass
+
+
+def _splash_close():
+    global _ROOT, _SPLASH, _SPLASH_LABEL
+    if _ROOT is not None:
+        try:
+            _ROOT.destroy()
+        except tk.TclError:
+            pass
+    _ROOT = _SPLASH = _SPLASH_LABEL = None
+
+
+if __name__ == "__main__":
+    try:
+        _splash_show("Cargando bibliotecas…")
+    except Exception:  # noqa: BLE001  (si la ventana de carga falla, el programa sigue igual)
+        _splash_close()
+
 import numpy as np
+_splash_msg("Cargando bibliotecas de imagen…")
 import SimpleITK as sitk
+_splash_msg("Cargando visualización…")
 import matplotlib
 
 matplotlib.use("TkAgg")
@@ -50,6 +111,10 @@ OK = "#4cc38a"
 VIEW_BG = "#0d0e12"
 
 _FAIL = object()  # marca de error en operaciones largas
+
+# Si es True, al cargar la segunda resonancia se compara el paciente con la primera
+# (metadatos DICOM). Ponerlo en False si la anonimización de los estudios lo impide.
+VERIFICAR_PACIENTE = True
 
 # Opciones de registración (mismas ramas que mri_registration_tool.registration_tool)
 REG_OPTIONS = [
@@ -93,6 +158,32 @@ def slice_to_array(s):
 def is_rgb(a):
     return a.ndim == 3 and a.shape[-1] in (3, 4)
 
+def patient_info(md):
+    """Datos de identificación del paciente a partir de los metadatos DICOM:
+    ID (0010|0020), nombre (0010|0010) y fecha de nacimiento (0010|0030)."""
+    first = md[0] if isinstance(md, (list, tuple)) and md else md
+    getter = getattr(first, "get", None)
+    info = {"id": "", "name": "", "birth": ""}
+    if getter is None:
+        return info
+    for key, tag in (("id", "0010|0020"), ("name", "0010|0010"), ("birth", "0010|0030")):
+        try:
+            v = getter(tag)
+        except Exception:  # noqa: BLE001
+            v = None
+        info[key] = " ".join(str(v).replace("^", " ").split()).upper() if v else ""
+    return info
+
+
+def same_patient(a, b):
+    """True / False si se pueden comparar; None si los metadatos no traen datos del paciente.
+    Se compara el ID; si falta, el nombre y la fecha de nacimiento."""
+    if a["id"] and b["id"]:
+        return a["id"] == b["id"]
+    comparable = [k for k in ("name", "birth") if a[k] and b[k]]
+    if not comparable:
+        return None
+    return all(a[k] == b[k] for k in comparable)
 
 # --------------------------------------------------------------------------
 # Visor de cortes (con deslizador y rueda del mouse)
@@ -128,7 +219,9 @@ class SliceViewer(ttk.Frame):
         self._panels = []
         self._updating = False
         self.on_change = None  # callback(idx) al cambiar de corte
+        self.on_click = None   # callback(k) al hacer clic sobre el panel k (0 = izquierdo)
         self.unit = "Corte"    # texto de la etiqueta ("Corte", "Captura", ...)
+        self.canvas.mpl_connect("button_press_event", self._on_click)
 
     # -- API --------------------------------------------------------------
     def clear(self):
@@ -163,7 +256,7 @@ class SliceViewer(ttk.Frame):
                 if hi <= lo:
                     hi = lo + 1.0
                 im = ax.imshow(arrs[0], cmap="gray", vmin=lo, vmax=hi)
-            self._panels.append(SimpleNamespace(im=im, arrs=arrs, rgb=rgb))
+            self._panels.append(SimpleNamespace(im=im, arrs=arrs, rgb=rgb, ax=ax))
         self.fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.93, wspace=0.03)
         self.slider.config(to=max(self.n - 1, 1))
         self.goto(self.n // 2)
@@ -193,6 +286,14 @@ class SliceViewer(ttk.Frame):
         if a.max() > 1.0:
             a = a / 255.0
         return np.clip(a, 0, 1)
+
+    def _on_click(self, e):
+        if self.on_click is None or e.inaxes is None or e.button != 1:
+            return
+        for k, p in enumerate(self._panels):
+            if p.ax is e.inaxes:
+                self.on_click(k)
+                break
 
     def _on_slider(self, v):
         if not self._updating:
@@ -508,19 +609,62 @@ class NervApp(tk.Tk):
         self.btn_spectro.config(bg=ACCENT if on_mrs else PANEL_HI, fg="white" if on_mrs else FG,
                                 activebackground=ACCENT if on_mrs else "#323744")
 
-    def busy(self, msg, fn, *a, **k):
-        """Ejecuta fn en el hilo principal mostrando cursor de espera y
-        capturando errores (los módulos de NERV abren ventanas propias)."""
+    def _working_window(self, msg):
+        """Ventanita sin bordes, centrada sobre la ventana principal, que avisa qué se está haciendo."""
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.configure(bg=ACCENT)
+        box = tk.Frame(win, bg=PANEL, padx=36, pady=22)
+        box.pack(padx=2, pady=2)
+        tk.Label(box, text=msg, bg=PANEL, fg=FG, font=("Segoe UI", 12, "bold"),
+                 wraplength=380, justify="center").pack()
+        tk.Label(box, text="Esto puede tardar unos instantes. No cierre la aplicación.",
+                 bg=PANEL, fg=FG_DIM, font=("Segoe UI", 9)).pack(pady=(8, 0))
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - h) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.lift()
+        win.update()  # fuerza que se dibuje antes de empezar el trabajo (que bloquea la ventana)
+        return win
+
+    @staticmethod
+    def _close_working(win):
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def busy(self, msg, fn, *a, _popup=True, **k):
+        """Ejecuta fn en el hilo principal mostrando una ventanita con la acción en curso, cursor
+        de espera y capturando errores (los módulos de NERV abren ventanas propias).
+        _popup=False: no muestra la ventanita (para acciones que piden archivos o abren ventanas)."""
+        if getattr(self, "_is_busy", False):
+            return _FAIL  # ya hay una acción en curso: se ignoran clics repetidos
+        self._is_busy = True
         self.status.set(msg)
         self.config(cursor="watch")
-        self.update_idletasks()
+        win = None
+        if _popup:
+            try:
+                win = self._working_window(msg)
+            except Exception:  # noqa: BLE001
+                win = None
+        if win is None:
+            self.update_idletasks()
         try:
             return fn(*a, **k)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
+            self._close_working(win)
+            win = None
             messagebox.showerror("Error", f"{msg}\n\n{type(e).__name__}: {e}")
             return _FAIL
         finally:
+            self._close_working(win)
+            self._is_busy = False
             self.config(cursor="")
             self.status.set("Listo")
 
@@ -542,7 +686,7 @@ class NervApp(tk.Tk):
                      "Seleccioná la carpeta DICOM de la resonancia temprana y la de la tardía.")
         card = ttk.Frame(f, style="Card.TFrame")
         card.pack(fill="x", pady=(0, 14))
-        rows = [("Resonancia temprana (T1)", "t1"), ("Resonancia tardía (T2)", "t2")]
+        rows = [("Resonancia temprana", "t1"), ("Resonancia tardía", "t2")]
         for r, (txt, which) in enumerate(rows):
             ttk.Label(card, text=txt, style="Card.TLabel", font=("Segoe UI", 10, "bold")).grid(
                 row=r, column=0, sticky="w", padx=16, pady=12)
@@ -572,6 +716,12 @@ class NervApp(tk.Tk):
         res = self.busy(f"Cargando resonancia {name}…", self._load_study, which, path)
         if res is _FAIL:
             return
+        img, md, slices = res
+        if not self._check_same_patient(which, md):
+            return  # otro paciente: no se carga y se conserva lo que ya estaba cargado
+        setattr(self.s, f"{which}_img", img)
+        setattr(self.s, f"{which}_md", md)
+        setattr(self.s, f"{which}_slices", slices)
         lbl = getattr(self, f"lbl_{which}")
         lbl.config(text=path, style="Ok.TLabel")
         if which == "t1":
@@ -585,17 +735,36 @@ class NervApp(tk.Tk):
     def _load_study(self, which, path):
         img, md = self.backend.load_study(path, which)
         slices = self.backend.to_slices(img)
-        setattr(self.s, f"{which}_img", img)
-        setattr(self.s, f"{which}_md", md)
-        setattr(self.s, f"{which}_slices", slices)
+        return img, md, slices
+
+    def _check_same_patient(self, which, md):
+        """Evita cargar la resonancia temprana y la tardía de pacientes distintos."""
+        if not VERIFICAR_PACIENTE or self.backend.demo:
+            return True
+        other = "t2" if which == "t1" else "t1"
+        md_other = getattr(self.s, f"{other}_md")
+        if md_other is None:
+            return True
+        same = same_patient(patient_info(md), patient_info(md_other))
+        if same is False:
+            messagebox.showerror(
+                "Error",
+                "Error: debe cargar dos estudios del mismo paciente.\n\n"
+                "El estudio seleccionado pertenece a un paciente distinto del ya cargado, por lo que "
+                "no se cargó.\nPara analizar otro paciente use Archivo > Nuevo análisis.")
+            return False
+        if same is None:
+            self.status.set("Advertencia: los estudios no traen datos del paciente, "
+                            "no se pudo verificar que sean del mismo paciente.")
+        return True
 
     def _show_loaded(self):
         s = self.s
         lists, titles = [], []
         if s.t1_slices:
-            lists.append(s.t1_slices); titles.append("RM temprana (T1) — original")
+            lists.append(s.t1_slices); titles.append("RM temprana — original")
         if s.t2_slices:
-            lists.append(s.t2_slices); titles.append("RM tardía (T2) — original")
+            lists.append(s.t2_slices); titles.append("RM tardía — original")
         self.view_load.set_images(lists, titles)
         if s.t1_slices and s.t2_slices:
             self.done.add(0)
@@ -623,8 +792,8 @@ class NervApp(tk.Tk):
         self.fixed_var = tk.StringVar(value="t1")
         self.fixed_box = ttk.Frame(row2)
         ttk.Label(self.fixed_box, text="Resonancia fija:").pack(side="left", padx=(0, 8))
-        ttk.Radiobutton(self.fixed_box, text="Temprana (T1)", value="t1", variable=self.fixed_var).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(self.fixed_box, text="Tardía (T2)", value="t2", variable=self.fixed_var).pack(side="left")
+        ttk.Radiobutton(self.fixed_box, text="Temprana", value="t1", variable=self.fixed_var).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(self.fixed_box, text="Tardía", value="t2", variable=self.fixed_var).pack(side="left")
         self.lbl_reg = ttk.Label(row2, text="", style="Ok.TLabel")
         self.lbl_reg.pack(side="left", padx=14)
 
@@ -656,7 +825,8 @@ class NervApp(tk.Tk):
         s = self.s
         mode, fixed = self.reg_mode.get(), self.fixed_var.get()
         res = self.busy("Registrando imágenes… (puede tardar varios minutos)", self.backend.register,
-                        s.t1_img, s.t1_md, s.t2_img, s.t2_md, mode, fixed)
+                        s.t1_img, s.t1_md, s.t2_img, s.t2_md, mode, fixed,
+                        _popup=(mode in ("deformable", "interna")))
         if res is _FAIL:
             return
         # Se parte siempre de los volúmenes originales: cada intento es independiente.
@@ -665,9 +835,9 @@ class NervApp(tk.Tk):
         s.tram = s.subtraction = None
         self.lbl_reg.config(text=f"Registración aplicada: {REG_NAMES.get(s.tipo, s.tipo)}")
         if mode == "externa" and fixed == "t2":
-            titles = ["T1 (registrada)", "T2 (fija)"]
+            titles = ["Temprana (registrada)", "Tardía (fija)"]
         else:
-            titles = ["T1 (fija)", "T2 (registrada)"]
+            titles = ["Temprana (fija)", "Tardía (registrada)"]
         self.view_reg.set_images([s.t1_list, s.t2_list], titles)
         self.btn_accept_reg.config(state="normal")
         self.btn_export_reg.config(state="normal")
@@ -755,7 +925,7 @@ class NervApp(tk.Tk):
         if s.tram is None and s.subtraction is None:
             return
         self._draw_hist()
-        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana (T1)", "TRAM"])
+        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana", "TRAM"])
 
     def _draw_hist(self):
         if self.s.subtraction is None or not hasattr(self, "_sub_arrays"):
@@ -782,7 +952,7 @@ class NervApp(tk.Tk):
         s.tram_prev, s.tram, s.clip = (s.tram, s.clip), new, clip
         self.lbl_clip.config(text=f"Recorte actual: {clip}" if clip else "Sin recorte")
         idx = self.view_tram.idx
-        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana (T1)", "TRAM"])
+        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana", "TRAM"])
         self.view_tram.goto(idx)
 
     def apply_clip(self):
@@ -804,7 +974,7 @@ class NervApp(tk.Tk):
         s.tram_prev = None
         self.lbl_clip.config(text=f"Recorte actual: {s.clip}" if s.clip else "Sin recorte")
         idx = self.view_tram.idx
-        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana (T1)", "TRAM"])
+        self.view_tram.set_images([s.t1_list, s.tram], ["RM temprana", "TRAM"])
         self.view_tram.goto(idx)
 
     def reset_clip(self):
@@ -852,14 +1022,14 @@ class NervApp(tk.Tk):
     def _page_mrs(self):
         f = ttk.Frame(self.container)
         self._header(f, "Espectroscopia (MRS)",
-                     "Cargá las capturas de MRS, buscá el corte de la T1 que les corresponde y confirmalo. "
+                     "Cargá las capturas de MRS, buscá el corte de la RM Temprana que les corresponde y confirmalo. "
                      "El índice queda guardado para ver luego el mismo corte del TRAM junto a la MRS.")
         top = ttk.Frame(f)
         top.pack(fill="x", pady=(0, 8))
         ttk.Button(top, text="1 · Cargar capturas…", command=self.mrs_load).pack(side="left")
         self.lbl_mrs_caps = ttk.Label(top, text="Sin capturas", style="Dim.TLabel")
         self.lbl_mrs_caps.pack(side="left", padx=12)
-        self.btn_mrs_find = ttk.Button(top, text="2 · Buscar corte en la T1", style="Accent.TButton",
+        self.btn_mrs_find = ttk.Button(top, text="2 · Buscar corte en la RM Temprana", style="Accent.TButton",
                                        state="disabled", command=self.mrs_find)
         self.btn_mrs_find.pack(side="left")
 
@@ -882,6 +1052,7 @@ class NervApp(tk.Tk):
         self.view_mrs = SliceViewer(body)
         self.view_mrs.pack(side="left", fill="both", expand=True)
         self.view_mrs.on_change = self._mrs_on_change
+        self.view_mrs.on_click = self._mrs_panel_clicked
 
         ttk.Label(card, text="Corte de la MRS", style="Card.TLabel",
                   font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=14, pady=(14, 4))
@@ -892,12 +1063,19 @@ class NervApp(tk.Tk):
         self.mrs_base = tk.StringVar(value="t1")
         self.mrs_base_row = ttk.Frame(card, style="Card.TFrame")
         ttk.Label(self.mrs_base_row, text="Izquierda:", style="CardDim.TLabel").pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(self.mrs_base_row, text="T1", value="t1", variable=self.mrs_base,
+        ttk.Radiobutton(self.mrs_base_row, text="RM temprana", value="t1", variable=self.mrs_base,
                         style="Card.TRadiobutton", command=self._mrs_refresh_compare).pack(side="left", padx=(0, 10))
         self.rb_mrs_tram = ttk.Radiobutton(self.mrs_base_row, text="TRAM", value="tram", variable=self.mrs_base,
                                            style="Card.TRadiobutton", command=self._mrs_refresh_compare)
         self.rb_mrs_tram.pack(side="left")
 
+        # botón para alternar qué se recorre: las capturas de MRS o los cortes de la imagen izquierda
+        self.mrs_nav_row = ttk.Frame(card, style="Card.TFrame")
+        self.btn_mrs_nav = ttk.Button(self.mrs_nav_row, text="", command=self.mrs_toggle_nav)
+        self.btn_mrs_nav.pack(fill="x")
+        ttk.Label(self.mrs_nav_row, text="También podés hacer clic sobre la imagen de la izquierda.",
+                  style="CardDim.TLabel", wraplength=295, justify="left").pack(anchor="w", pady=(4, 0))
+        
         self.mrs_tram_box = ttk.Frame(card, style="Card.TFrame")
         ttk.Label(self.mrs_tram_box, text="Histograma del corte (resta)", style="Card.TLabel",
                   font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 2))
@@ -926,7 +1104,8 @@ class NervApp(tk.Tk):
     def _reset_mrs(self):
         """Descarta capturas, índice y cortes de la T1 (al cargar una T1 nueva o empezar de cero)."""
         self.m = SimpleNamespace(captures=None, arrays=None, candidates=None, start=None, index=None,
-                                 score=None, note="", mode="idle", tram=None, clip=None)
+                                 score=None, note="", mode="idle", tram=None, clip=None,
+                                 nav="mrs", cap_idx=0) # nav: "mrs" recorre capturas | "slices" recorre cortes
         if hasattr(self, "view_mrs"):
             self.mrs_base.set("t1")
             self.view_mrs.clear()
@@ -943,6 +1122,7 @@ class NervApp(tk.Tk):
         self.btn_mrs_confirm.config(state="disabled")
         self.btn_mrs_reselect.config(state="disabled")
         self.mrs_base_row.pack_forget()
+        self.mrs_nav_row.pack_forget()
         self.mrs_tram_box.pack_forget()
         self.lbl_mrs_info.config(text="Cargá las capturas y buscá el corte para empezar.")
 
@@ -978,7 +1158,7 @@ class NervApp(tk.Tk):
     # -- flujo --------------------------------------------------------------
     def open_mrs(self):
         if not self.s.t1_slices:
-            messagebox.showinfo("Espectroscopia", "Primero cargá la resonancia T1 (paso 1).")
+            messagebox.showinfo("Espectroscopia", "Primero cargá la resonancia temprana (paso 1).")
             return
         self.show_page(4)
 
@@ -996,7 +1176,7 @@ class NervApp(tk.Tk):
         mrs = self._mrs_module()
         if mrs is None:
             return
-        caps = self.busy("Cargando capturas de MRS…", mrs.cargar_capturas_mrs)
+        caps = self.busy("Cargando capturas de MRS…", mrs.cargar_capturas_mrs, _popup = False)
         if caps is _FAIL or not caps:
             return
         self._reset_mrs()
@@ -1012,11 +1192,11 @@ class NervApp(tk.Tk):
             return
         m = self.m
         if m.arrays is None:
-            arr = self.busy("Preparando los cortes de la T1…", self.backend.to_arrays, self.s.t1_img)
+            arr = self.busy("Preparando los cortes de la RM temprana…", self.backend.to_arrays, self.s.t1_img)
             if arr is _FAIL:
                 return
             m.arrays = arr
-        res = self.busy("Buscando el corte de la T1 que coincide con la MRS…",
+        res = self.busy("Buscando el corte de la RM temprana que coincide con la MRS…",
                         mrs.buscar_corte_t1, m.arrays, m.captures[0])
         if res is _FAIL:
             return
@@ -1031,7 +1211,7 @@ class NervApp(tk.Tk):
         else:
             m.candidates = list(range(n))
             m.start = n // 2
-            m.note = (f"No hay una coincidencia suficiente con la T1 (mejor correlación {score:.2f}). "
+            m.note = (f"No hay una coincidencia suficiente con la RM temprana (mejor correlación {score:.2f}). "
                       "Planificación sobre otra secuencia (p. ej. T2-FLAIR): elegí el corte manualmente.")
         m.index = None
         self._mrs_start_selection()
@@ -1045,7 +1225,7 @@ class NervApp(tk.Tk):
         cap = self._rgb(m.captures[0])
         self.view_mrs.unit = "Candidato"
         self.view_mrs.set_images([[m.arrays[i] for i in m.candidates], [cap] * len(m.candidates)],
-                                 ["T1 — corte candidato", "MRS — captura de referencia"])
+                                 ["RM temprana — corte candidato", "MRS — captura de referencia"])
         self.view_mrs.goto(m.candidates.index(start))
         self._mrs_mode_ui()
 
@@ -1056,13 +1236,19 @@ class NervApp(tk.Tk):
         m.index = m.candidates[self.view_mrs.idx]
         self.lbl_mrs_status.config(text=f"✓ Corte {m.index + 1} confirmado")
         self.btn_spectro.config(text=f"✓  Espectroscopia — corte {m.index + 1}")
-        self.status.set(f"Espectroscopia: corte {m.index + 1} de la T1 guardado")
+        self.status.set(f"Espectroscopia: corte {m.index + 1} de la RM temprana guardado")
         self._refresh_mrs_buttons()
         m.mode = "compare"
+        m.nav, m.cap_idx = "mrs", 0
         self._mrs_refresh_compare()
 
     # -- comparación (T1 o TRAM, fijo, junto a las capturas) ----------------
     def _mrs_refresh_compare(self, keep=False):
+        """Izquierda: RM temprana o TRAM. Derecha: capturas de MRS.
+        m.nav = "mrs"    -> se recorren las capturas, con el corte fijo.
+        m.nav = "slices" -> se recorren los cortes, con la captura fija.
+        Los índices viven en m.index (corte) y m.cap_idx (captura); `keep` se mantiene
+        solo por compatibilidad con las llamadas existentes."""
         s, m = self.s, self.m
         if m.index is None:
             return
@@ -1072,22 +1258,53 @@ class NervApp(tk.Tk):
                 m.tram, m.clip = s.tram, s.clip
                 self.mrs_clip_var.set(s.clip or "")
                 self.lbl_mrs_clip.config(text=f"Recorte en esta vista: {m.clip}" if m.clip else "Sin recorte")
-            base, title = m.tram[m.index], f"TRAM — corte {m.index + 1}"
+            base_list, name = m.tram, "TRAM"
         else:
-            base, title = m.arrays[m.index], f"T1 — corte {m.index + 1}"
+            base_list, name = m.arrays, "RM temprana"
         caps = [self._rgb(c) for c in m.captures]
-        idx = self.view_mrs.idx if keep else 0
+        # Los índices se leen ANTES de armar las imágenes: set_images() llama a goto(), que
+        # dispara _mrs_on_change y los pisaría.
+        slice_idx = max(0, min(m.index, len(base_list) - 1))
+        cap_idx = max(0, min(m.cap_idx, len(caps) - 1))
         m.mode = "compare"
-        self.view_mrs.unit = "Captura"
-        self.view_mrs.set_images([[base] * len(caps), caps], [title, "MRS — capturas"])
-        self.view_mrs.goto(idx)
+        if m.nav == "slices":
+            self.view_mrs.unit = "Corte"
+            self.view_mrs.set_images([base_list, [caps[cap_idx]] * len(base_list)],
+                                     [f"{name} — recorriendo cortes", f"MRS — captura {cap_idx + 1} (fija)"])
+            self.view_mrs.goto(slice_idx)
+        else:
+            self.view_mrs.unit = "Captura"
+            self.view_mrs.set_images([[base_list[slice_idx]] * len(caps), caps],
+                                     [f"{name} — corte {slice_idx + 1}", "MRS — capturas"])
+            self.view_mrs.goto(cap_idx)
         self._mrs_mode_ui()
         if use_tram:
             self._mrs_draw_hist()
 
+    def mrs_toggle_nav(self):
+        """Alterna entre recorrer las capturas (corte fijo) y recorrer los cortes (captura fija).
+        Al volver a las capturas, el último corte visto queda como el corte confirmado."""
+        m = self.m
+        if m.mode != "compare" or not m.captures:
+            return
+        if m.nav == "mrs":
+            m.nav = "slices"
+        else:
+            m.nav = "mrs"
+            self.lbl_mrs_status.config(text=f"✓ Corte {m.index + 1} confirmado")
+            self.btn_spectro.config(text=f"✓  Espectroscopia — corte {m.index + 1}")
+            self.status.set(f"Espectroscopia: corte {m.index + 1} de la RM temprana guardado")
+        self._mrs_refresh_compare()
+
+    def _mrs_panel_clicked(self, k):
+        """Clic sobre la imagen izquierda (RM temprana o TRAM) = alternar la navegación."""
+        if k == 0 and self.m.mode == "compare":
+            self.mrs_toggle_nav()
+
     def _mrs_mode_ui(self):
         m = self.m
         self.mrs_base_row.pack_forget()
+        self.mrs_nav_row.pack_forget()
         self.mrs_tram_box.pack_forget()
         self.btn_mrs_confirm.config(state="normal" if m.mode == "select" else "disabled")
         self.btn_mrs_reselect.config(state="normal" if (m.mode == "compare" and m.candidates) else "disabled")
@@ -1097,6 +1314,9 @@ class NervApp(tk.Tk):
             if not ready:
                 self.mrs_base.set("t1")
             self.mrs_base_row.pack(fill="x", padx=14, pady=(14, 0))
+            self.btn_mrs_nav.config(text="Fijar este corte y volver a las capturas" if m.nav == "slices"
+                                    else "Recorrer los cortes de la imagen izquierda")
+            self.mrs_nav_row.pack(fill="x", padx=14, pady=(10, 0))
             if self.mrs_base.get() == "tram":
                 self.mrs_tram_box.pack(fill="x", padx=14, pady=(10, 0))
         self._mrs_on_change(self.view_mrs.idx)
@@ -1108,9 +1328,23 @@ class NervApp(tk.Tk):
             self.lbl_mrs_info.config(
                 text=f"Candidato {idx + 1} de {len(m.candidates)}  ·  corte {m.candidates[idx] + 1} de {n}\n\n{m.note}")
         elif m.mode == "compare":
-            extra = "\nTRAM en el mismo índice que la T1." if self.mrs_base.get() == "tram" else ""
-            self.lbl_mrs_info.config(
-                text=f"Corte confirmado: {m.index + 1} de {n}\nCaptura {idx + 1} de {len(m.captures)}{extra}")
+            tram = self.mrs_base.get() == "tram"
+            if m.nav == "slices":
+                m.index = idx  # el corte elegido sigue al deslizador
+                self.lbl_mrs_status.config(text=f"Recorriendo cortes — corte {idx + 1}")
+                self.lbl_mrs_info.config(
+                    text=f"Recorriendo los cortes ({'TRAM' if tram else 'RM temprana'}): corte {idx + 1} de {n}\n"
+                         f"Captura {m.cap_idx + 1} de {len(m.captures)} (fija).\n\n"
+                         "Hacé clic en la imagen izquierda o usá el botón para fijar este corte "
+                         "y volver a las capturas.")
+                if tram and self._tram_ready():
+                    self._mrs_draw_hist()
+            else:
+                m.cap_idx = idx
+                extra = "\nTRAM en el mismo índice que la RM temprana." if tram else ""
+                self.lbl_mrs_info.config(
+                    text=f"Corte confirmado: {m.index + 1} de {n}\nCaptura {idx + 1} de {len(m.captures)}{extra}"
+                         "\n\nPara elegir otro corte, hacé clic en la imagen izquierda o usá el botón.")
 
     # -- histograma y recorte del TRAM en esta vista --------------------------
     def _mrs_draw_hist(self):
@@ -1168,22 +1402,24 @@ def main():
     if demo:
         backend = DemoBackend()
     else:
-        # Los módulos de NERV pueden crear ventanas Tk al importarse: se prepara una raíz oculta primero.
-        probe = tk.Tk()
-        probe.withdraw()
+        # Los módulos de NERV pueden crear ventanas Tk al importarse: la raíz oculta creada
+        # al inicio (junto con la ventana de carga) cumple ese papel.
+        _splash_msg("Cargando módulos de NERV…")
         try:
             backend = RealBackend()
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
+            if _SPLASH is not None:
+                _SPLASH.withdraw()
             use_demo = messagebox.askyesno(
                 "No se pudieron cargar los módulos de NERV",
                 f"{type(e).__name__}: {e}\n\n¿Querés abrir la interfaz en modo demo (datos sintéticos)?")
-            probe.destroy()
             if not use_demo:
+                _splash_close()
                 return
             backend = DemoBackend()
-        else:
-            probe.destroy()
+    _splash_msg("Iniciando interfaz…")
+    _splash_close()
     NervApp(backend).mainloop()
 
 
